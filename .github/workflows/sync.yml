@@ -1,7 +1,7 @@
 name: Sync
 
-# Copies the files of Auto-Flow's .github/models-mirror.txt from Auto-Flow's models-1 release onto this
-# repository's models-1 release, checked by size and SHA-256. A file already here at its size is skipped.
+# Copies every file of Auto-Flow's models-1 release onto this repository's models-1 release, checked by size
+# and by the SHA-256 GitHub keeps for each release file. A file already here at its size is skipped.
 
 on:
   workflow_dispatch:
@@ -24,8 +24,7 @@ jobs:
       - name: Copy missing files
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE: https://github.com/Alalkipgen/Auto-Flow/releases/download/models-1
-          LIST: https://raw.githubusercontent.com/Alalkipgen/Auto-Flow/main/.github/models-mirror.txt
+          REPO: Alalkipgen/Auto-Flow
         run: |
           set -euo pipefail
           tag=models-1
@@ -33,15 +32,19 @@ jobs:
             gh release create "$tag" --prerelease --title "Models 1 (mirror)" \
               --notes "Mirror of Alalkipgen/Auto-Flow's models-1: same names, sizes and SHA-256."
           fi
-          curl -sfL --retry 3 -o list.txt "$LIST"
+          # Every file of Auto-Flow's models-1 release: <name> <bytes> <sha256>, from the release's own digests.
+          gh api "repos/$REPO/releases/tags/$tag" --paginate \
+            --jq '.assets[] | "\(.name) \(.size) \(.digest // "" | sub("^sha256:"; ""))"' > list.txt
+          [ -s list.txt ] || { echo "::error::no files on $REPO $tag"; exit 1; }
           have=$(gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size)"')
           work=$(mktemp -d)
           copied=0
-          while read -r name bytes sha src; do
-            { [ -z "${name:-}" ] || [ "${name#\#}" != "$name" ]; } && continue
+          while read -r name bytes sha; do
+            [ -z "${name:-}" ] && continue
             if grep -qxF "$name $bytes" <<<"$have"; then continue; fi
+            [ ${#sha} = 64 ] || { echo "::error::$name has no SHA-256 on $REPO"; exit 1; }
             f="$work/$name"
-            curl -sfL --retry 3 --connect-timeout 20 -o "$f" "$SOURCE/$name"
+            curl -sfL --retry 3 --connect-timeout 20 -o "$f" "https://github.com/$REPO/releases/download/$tag/$name"
             got=$(stat -c %s "$f")
             [ "$got" = "$bytes" ] || { echo "::error::$name: $got bytes, not $bytes"; exit 1; }
             echo "$sha  $f" | sha256sum -c --quiet - || { echo "::error::$name: wrong SHA-256"; exit 1; }
@@ -51,15 +54,16 @@ jobs:
             echo "::notice::$name copied"
           done < list.txt
           echo "copied $copied file(s)"
-      - name: Every listed file is here
+      - name: Every file is here with the same SHA-256
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          have=$(gh release view models-1 --json assets --jq '.assets[] | "\(.name) \(.size)"')
+          have=$(gh api repos/${{ github.repository }}/releases/tags/models-1 --paginate \
+            --jq '.assets[] | "\(.name) \(.size) \(.digest // "" | sub("^sha256:"; ""))"')
           missing=0
-          while read -r name bytes sha src; do
-            { [ -z "${name:-}" ] || [ "${name#\#}" != "$name" ]; } && continue
-            grep -qxF "$name $bytes" <<<"$have" || { echo "::error::$name is missing"; missing=1; }
+          while read -r name bytes sha; do
+            [ -z "${name:-}" ] && continue
+            grep -qxF "$name $bytes $sha" <<<"$have" || { echo "::error::$name is missing or differs"; missing=1; }
           done < list.txt
           exit $missing
