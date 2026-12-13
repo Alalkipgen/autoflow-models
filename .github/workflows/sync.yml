@@ -1,0 +1,65 @@
+name: Sync
+
+# Copies the files of Auto-Flow's .github/models-mirror.txt from Auto-Flow's models-1 release onto this
+# repository's models-1 release, checked by size and SHA-256. A file already here at its size is skipped.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy missing files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: https://github.com/Alalkipgen/Auto-Flow/releases/download/models-1
+          LIST: https://raw.githubusercontent.com/Alalkipgen/Auto-Flow/main/.github/models-mirror.txt
+        run: |
+          set -euo pipefail
+          tag=models-1
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --prerelease --title "Models 1 (mirror)" \
+              --notes "Mirror of Alalkipgen/Auto-Flow's models-1: same names, sizes and SHA-256."
+          fi
+          curl -sfL --retry 3 -o list.txt "$LIST"
+          have=$(gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size)"')
+          work=$(mktemp -d)
+          copied=0
+          while read -r name bytes sha src; do
+            { [ -z "${name:-}" ] || [ "${name#\#}" != "$name" ]; } && continue
+            if grep -qxF "$name $bytes" <<<"$have"; then continue; fi
+            f="$work/$name"
+            curl -sfL --retry 3 --connect-timeout 20 -o "$f" "$SOURCE/$name"
+            got=$(stat -c %s "$f")
+            [ "$got" = "$bytes" ] || { echo "::error::$name: $got bytes, not $bytes"; exit 1; }
+            echo "$sha  $f" | sha256sum -c --quiet - || { echo "::error::$name: wrong SHA-256"; exit 1; }
+            gh release upload "$tag" "$f" --clobber
+            rm -f "$f"
+            copied=$((copied + 1))
+            echo "::notice::$name copied"
+          done < list.txt
+          echo "copied $copied file(s)"
+      - name: Every listed file is here
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          have=$(gh release view models-1 --json assets --jq '.assets[] | "\(.name) \(.size)"')
+          missing=0
+          while read -r name bytes sha src; do
+            { [ -z "${name:-}" ] || [ "${name#\#}" != "$name" ]; } && continue
+            grep -qxF "$name $bytes" <<<"$have" || { echo "::error::$name is missing"; missing=1; }
+          done < list.txt
+          exit $missing
